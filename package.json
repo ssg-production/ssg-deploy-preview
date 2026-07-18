@@ -1,0 +1,52 @@
+{
+  "name": "ssg-deploy-preview",
+  "version": "0.1.0",
+  "description": "GitHub Action + zero-dependency Node CLI that, on every pull request, measures a static-site build and posts a sticky PR comment diffing build time and output size (total, gzipped, per-type, largest assets) against the base branch — with rollback-friendly build artifacts and an optional host-agnostic preview URL.",
+  "type": "module",
+  "bin": {
+    "ssg-deploy-preview": "bin/ssg-deploy-preview.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ssg",
+    "static-site-generator",
+    "github-action",
+    "pull-request",
+    "preview",
+    "deploy-preview",
+    "build-size",
+    "bundle-size",
+    "size-diff",
+    "gzip",
+    "ci",
+    "continuous-integration",
+    "performance-budget",
+    "sticky-comment",
+    "zero-dependencies"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ssg-production/ssg-deploy-preview.git"
+  },
+  "homepage": "https://www.ssg-production.com/",
+  "bugs": {
+    "url": "https://github.com/ssg-production/ssg-deploy-preview/issues"
+  },
+  "author": "ssg-production",
+  "license": "MIT"
+}

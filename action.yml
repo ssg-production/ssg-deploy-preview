@@ -1,0 +1,209 @@
+name: 'ssg-deploy-preview'
+description: >-
+  Measure a static-site build on every pull request and post a sticky PR comment
+  diffing build time and output size (total, gzipped, per-type, largest assets)
+  against the base branch — with rollback-friendly build artifacts and an
+  optional preview URL.
+author: 'ssg-production'
+
+branding:
+  icon: 'git-pull-request'
+  color: 'green'
+
+inputs:
+  directory:
+    description: 'Path to the built output directory to measure (e.g. dist, public, _site).'
+    required: true
+  build-command:
+    description: >-
+      Optional shell command that builds the site. When set, the action runs it
+      and records how long it took, so the comment can diff build time too.
+    required: false
+    default: ''
+  preview-url:
+    description: >-
+      Optional preview URL to include in the comment. Because preview hosting is
+      host-specific, this is host-agnostic: pass a URL directly, or have your
+      deploy step write one to a file and pass that path via preview-url-file.
+    required: false
+    default: ''
+  preview-url-file:
+    description: >-
+      Optional path to a file whose contents are the preview URL. Useful when a
+      previous deploy step (Cloudflare Pages, Netlify, …) writes the URL to disk.
+      Takes precedence over preview-url when the file exists and is non-empty.
+    required: false
+    default: ''
+  js-growth-threshold:
+    description: 'JavaScript growth warning threshold, in KB (default 50).'
+    required: false
+    default: '50'
+  fail-on-js-growth:
+    description: >-
+      When "true", fail the job if JavaScript grows past js-growth-threshold.
+      Off by default — the action never fails your build unless you opt in.
+    required: false
+    default: 'false'
+  comment:
+    description: 'Whether to upsert the sticky PR comment (true/false).'
+    required: false
+    default: 'true'
+  token:
+    description: 'GitHub token used to read/write the PR comment.'
+    required: false
+    default: ${{ github.token }}
+  artifact-name:
+    description: >-
+      Name for the uploaded build artifact. The artifact bundles the built site
+      plus its size report, so a merged PR can be rolled back or re-inspected.
+    required: false
+    default: 'site-build'
+  baseline-file:
+    description: >-
+      Path to a baseline size report (head.report.json from the base branch) to
+      diff against. The example workflow downloads this as an artifact. If it is
+      absent, the action renders a first-run "no baseline yet" comment.
+    required: false
+    default: 'ssg-deploy-preview-baseline.json'
+
+outputs:
+  report-file:
+    description: 'Path to the generated head size report JSON.'
+    value: ${{ steps.measure.outputs.report-file }}
+  js-growth-exceeded:
+    description: 'true when JS growth exceeded the threshold.'
+    value: ${{ steps.diff.outputs.js-growth-exceeded }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build site (optional, timed)
+      if: ${{ inputs.build-command != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        start=$(date +%s)
+        # Run the user's build command through bash so pipelines/&& work.
+        bash -c "${{ inputs.build-command }}"
+        end=$(date +%s)
+        echo "SSG_DP_BUILD_TIME=$((end - start))" >> "$GITHUB_ENV"
+
+    - name: Measure head build
+      id: measure
+      shell: bash
+      run: |
+        set -euo pipefail
+        report="${RUNNER_TEMP}/ssg-deploy-preview.head.json"
+        args=(measure "${{ inputs.directory }}" --out "$report")
+        if [ -n "${SSG_DP_BUILD_TIME:-}" ]; then
+          args+=(--build-time "${SSG_DP_BUILD_TIME}")
+        fi
+        node "${{ github.action_path }}/bin/ssg-deploy-preview.js" "${args[@]}"
+        echo "report-file=$report" >> "$GITHUB_OUTPUT"
+
+    - name: Resolve preview URL
+      id: preview
+      shell: bash
+      run: |
+        set -euo pipefail
+        url="${{ inputs.preview-url }}"
+        file="${{ inputs.preview-url-file }}"
+        if [ -n "$file" ] && [ -s "$file" ]; then
+          # Trim surrounding whitespace/newlines from the file's contents.
+          url="$(tr -d '\r\n' < "$file" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        fi
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+
+    - name: Diff against baseline & render comment
+      id: diff
+      shell: bash
+      run: |
+        set -euo pipefail
+        head="${{ steps.measure.outputs.report-file }}"
+        comment="${RUNNER_TEMP}/ssg-deploy-preview.comment.md"
+        diffjson="${RUNNER_TEMP}/ssg-deploy-preview.diff.json"
+
+        base_args=()
+        if [ -s "${{ inputs.baseline-file }}" ]; then
+          echo "Using baseline report: ${{ inputs.baseline-file }}"
+          base_args=(--base "${{ inputs.baseline-file }}")
+        else
+          echo "No baseline report found (first run) — rendering absolute sizes."
+        fi
+
+        preview_args=()
+        if [ -n "${{ steps.preview.outputs.url }}" ]; then
+          preview_args=(--preview-url "${{ steps.preview.outputs.url }}")
+        fi
+
+        cli=("node" "${{ github.action_path }}/bin/ssg-deploy-preview.js" "diff" \
+          --head "$head" \
+          --js-growth-threshold "${{ inputs.js-growth-threshold }}" \
+          "${base_args[@]}" "${preview_args[@]}")
+
+        # Markdown comment for humans, JSON for the threshold gate.
+        "${cli[@]}" --format md > "$comment"
+        "${cli[@]}" --format json > "$diffjson"
+
+        exceeded=$(node -e "process.stdout.write(String(require('$diffjson').jsGrowthExceeded))")
+        echo "js-growth-exceeded=$exceeded" >> "$GITHUB_OUTPUT"
+        echo "comment-file=$comment" >> "$GITHUB_OUTPUT"
+
+    - name: Upsert sticky PR comment
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        # Never let commenting fail the job — it is advisory. `|| true` on the
+        # outer block keeps a transient API hiccup from turning the run red.
+        set -uo pipefail
+        {
+          set -e
+          comment="${{ steps.diff.outputs.comment-file }}"
+          repo="${{ github.repository }}"
+          pr="${{ github.event.pull_request.number }}"
+          marker="<!-- ssg-deploy-preview -->"
+
+          # Find an existing sticky comment authored by this action.
+          existing=$(gh api --paginate \
+            "repos/${repo}/issues/${pr}/comments" \
+            --jq "map(select(.body | contains(\"${marker}\"))) | .[0].id // empty")
+
+          if [ -n "$existing" ]; then
+            echo "Updating existing comment #${existing}"
+            gh api --method PATCH \
+              "repos/${repo}/issues/comments/${existing}" \
+              -F body=@"$comment" >/dev/null
+          else
+            echo "Creating new sticky comment"
+            gh api --method POST \
+              "repos/${repo}/issues/${pr}/comments" \
+              -F body=@"$comment" >/dev/null
+          fi
+        } || echo "::warning title=ssg-deploy-preview::Could not upsert the PR comment (non-fatal)."
+
+    - name: Bundle build + report for upload
+      shell: bash
+      run: |
+        set -euo pipefail
+        staging="${RUNNER_TEMP}/ssg-deploy-preview-artifact"
+        rm -rf "$staging"
+        mkdir -p "$staging/site"
+        cp -R "${{ inputs.directory }}/." "$staging/site/"
+        cp "${{ steps.measure.outputs.report-file }}" "$staging/head.report.json"
+        echo "SSG_DP_ARTIFACT_DIR=$staging" >> "$GITHUB_ENV"
+
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ env.SSG_DP_ARTIFACT_DIR }}
+        if-no-files-found: warn
+
+    - name: Enforce JS growth budget (opt-in)
+      if: ${{ inputs.fail-on-js-growth == 'true' && steps.diff.outputs.js-growth-exceeded == 'true' }}
+      shell: bash
+      run: |
+        echo "::error title=ssg-deploy-preview::JavaScript growth exceeded the ${{ inputs.js-growth-threshold }} KB budget."
+        exit 1

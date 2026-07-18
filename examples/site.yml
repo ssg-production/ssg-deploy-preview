@@ -1,0 +1,118 @@
+# Example: measure every pull request and post a sticky size/time diff comment.
+#
+# Copy this to .github/workflows/deploy-preview.yml in your own repository and
+# adjust the build command / output directory for your static-site generator
+# (Astro=dist, Eleventy=_site, Hugo=public, Next export=out, …).
+#
+# How the baseline works
+# ----------------------
+# To diff a pull request against the base branch, the action needs the base
+# branch's size report. This workflow stores that report as an artifact on every
+# push to the default branch ("refresh-baseline" job), and each PR downloads the
+# most recent one ("preview" job) before running the action. The very first PR,
+# before any baseline exists, simply renders a "no baseline yet" comment.
+
+name: Deploy preview
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pull-requests: write # required so the action can upsert its sticky comment
+  actions: read # required so a PR can download the baseline artifact
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # On pull requests: build, diff against the stored baseline, comment.
+  # ---------------------------------------------------------------------------
+  preview:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Download the latest baseline size report produced by the default branch.
+      # `continue-on-error` keeps the first-ever PR (no baseline yet) working.
+      - name: Download baseline report
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download \
+            --repo "${{ github.repository }}" \
+            --name ssg-deploy-preview-baseline \
+            --dir baseline || echo "No baseline artifact yet — first run."
+          if [ -f baseline/head.report.json ]; then
+            cp baseline/head.report.json ssg-deploy-preview-baseline.json
+          fi
+
+      # OPTIONAL: deploy a real preview here and write its URL to preview-url.txt
+      # so the comment links straight to it. Two common hosts:
+      #
+      # Cloudflare Pages (Wrangler):
+      #   - name: Deploy preview to Cloudflare Pages
+      #     run: |
+      #       npm run build
+      #       url=$(npx wrangler pages deploy dist --project-name my-site \
+      #         --branch "pr-${{ github.event.pull_request.number }}" \
+      #         | grep -oE 'https://[^ ]+\.pages\.dev')
+      #       echo "$url" > preview-url.txt
+      #     env:
+      #       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      #       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      #
+      # Netlify:
+      #   - name: Deploy preview to Netlify
+      #     run: |
+      #       npm run build
+      #       npx netlify-cli deploy --dir=dist --json \
+      #         | node -e "process.stdin.on('data',d=>require('fs').writeFileSync('preview-url.txt',JSON.parse(d).deploy_url))"
+      #     env:
+      #       NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+      #       NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+
+      - name: Measure & comment
+        uses: ssg-production/ssg-deploy-preview@v1
+        with:
+          # The action runs and times the build for you when build-command is set.
+          build-command: npm ci && npm run build
+          directory: dist
+          baseline-file: ssg-deploy-preview-baseline.json
+          js-growth-threshold: '50'
+          # fail-on-js-growth: 'true' # opt in to fail the PR on a JS budget breach
+          preview-url-file: preview-url.txt # ignored if it doesn't exist
+          artifact-name: site-build
+          # token defaults to ${{ github.token }} — override only for a bot user.
+
+  # ---------------------------------------------------------------------------
+  # On push to the default branch: refresh the baseline report for future PRs.
+  # ---------------------------------------------------------------------------
+  refresh-baseline:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Re-use the action to build, time and measure. On a push there is no PR,
+      # so the comment step is skipped automatically; the artifact it uploads
+      # (named ssg-deploy-preview-baseline here) carries head.report.json, which
+      # the preview job downloads as the baseline for the next pull request.
+      - name: Measure & publish baseline
+        uses: ssg-production/ssg-deploy-preview@v1
+        with:
+          build-command: npm ci && npm run build
+          directory: dist
+          comment: 'false'
+          artifact-name: ssg-deploy-preview-baseline
